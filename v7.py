@@ -87,7 +87,7 @@ class PyTorchAllToAll:
 
         if buffer_key in self._comm_buffers:
             cached_buffer = self._comm_buffers[buffer_key]
-            if cached_buffer.numel() >= total_size:
+            if cached_buffer.numel() >= total_size and cached_buffer.dtype == dtype:
                 if isinstance(size, int):
                     return cached_buffer[:size].contiguous()
                 else:
@@ -148,19 +148,22 @@ class PyTorchAllToAll:
         ], dim=1)
 
         # Communication with optimized buffers
-        recv_counts_t = self._get_comm_buffer(self.world_size, torch.long, device, 'dispatch_recv_counts')
+        recv_counts_t = torch.empty(self.world_size, dtype=send_counts_t.dtype, device=device)
         dist.all_to_all_single(recv_counts_t, send_counts_t)
 
         total_recv = recv_counts_t.sum().item()
+
+        # Pre-allocate output tensors with consistent dtypes
+        expert_num_tokens = torch.zeros(self.num_local_experts, dtype=torch.int32, device=device)
+        expert_x = torch.empty((self.num_local_experts, self.max_recv, cfg.hidden_dim), dtype=cfg.in_dtype, device=device)
+        expert_meta = torch.empty((self.num_local_experts, self.max_recv, self.META_DIM), dtype=send_meta.dtype, device=device)
+
         if total_recv == 0:
             # Handle empty case
-            expert_num_tokens = torch.zeros(self.num_local_experts, dtype=torch.int32, device=device)
-            expert_x = torch.empty((self.num_local_experts, self.max_recv, cfg.hidden_dim), dtype=cfg.in_dtype, device=device)
-            expert_meta = torch.empty((self.num_local_experts, self.max_recv, self.META_DIM), dtype=torch.int32, device=device)
             return expert_num_tokens, expert_x, expert_meta
 
-        recv_buf = self._get_comm_buffer((total_recv, cfg.hidden_dim), cfg.in_dtype, device, 'dispatch_recv_buf')
-        recv_meta = self._get_comm_buffer((total_recv, self.META_DIM), torch.int32, device, 'dispatch_recv_meta')
+        recv_buf = torch.empty((total_recv, cfg.hidden_dim), dtype=send_buf.dtype, device=device)
+        recv_meta = torch.empty((total_recv, self.META_DIM), dtype=send_meta.dtype, device=device)
 
         # All-to-all communication
         dist.all_to_all_single(
@@ -174,11 +177,6 @@ class PyTorchAllToAll:
             output_split_sizes=[c * self.META_DIM for c in recv_counts_t.tolist()],
             input_split_sizes=[c * self.META_DIM for c in send_counts_t.tolist()],
         )
-
-        # Vectorized expert assignment
-        expert_num_tokens = torch.zeros(self.num_local_experts, dtype=torch.int32, device=device)
-        expert_x = torch.empty((self.num_local_experts, self.max_recv, cfg.hidden_dim), dtype=cfg.in_dtype, device=device)
-        expert_meta = torch.empty((self.num_local_experts, self.max_recv, self.META_DIM), dtype=torch.int32, device=device)
 
         if total_recv > 0:
             # Get local expert IDs
@@ -247,7 +245,7 @@ class PyTorchAllToAll:
 
         # Pre-allocate output tensors
         all_tokens = torch.empty(total_valid_tokens, cfg.hidden_dim, dtype=expert_y.dtype, device=device)
-        all_meta = torch.empty(total_valid_tokens, self.META_DIM, dtype=torch.int32, device=device)
+        all_meta = torch.empty(total_valid_tokens, self.META_DIM, dtype=expert_meta.dtype, device=device)
 
         # Vectorized token collection
         current_pos = 0
@@ -273,15 +271,15 @@ class PyTorchAllToAll:
         send_meta = all_meta[sort_indices]
 
         # Communication with optimized buffers
-        recv_counts_t = self._get_comm_buffer(self.world_size, torch.long, device, 'combine_recv_counts')
+        recv_counts_t = torch.empty(self.world_size, dtype=send_counts_t.dtype, device=device)
         dist.all_to_all_single(recv_counts_t, send_counts_t)
 
         total_recv = recv_counts_t.sum().item()
         if total_recv == 0:
             return out_tokens
 
-        recv_buf = self._get_comm_buffer((total_recv, cfg.hidden_dim), cfg.out_dtype, device, 'combine_recv_buf')
-        recv_meta = self._get_comm_buffer((total_recv, self.META_DIM), torch.int32, device, 'combine_recv_meta')
+        recv_buf = torch.empty((total_recv, cfg.hidden_dim), dtype=send_buf.dtype, device=device)
+        recv_meta = torch.empty((total_recv, self.META_DIM), dtype=send_meta.dtype, device=device)
 
         dist.all_to_all_single(
             recv_buf, send_buf,
