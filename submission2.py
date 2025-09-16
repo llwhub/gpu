@@ -27,21 +27,32 @@ class PyTorchAllToAll:
         
         # Flatten for efficient processing
         indices_flat = indices.view(-1)  # [num_tokens * topk]
+        # 下标是token的索引位置，value是rank的位置
         dst_ranks_flat = dst_ranks.view(-1)  # [num_tokens * topk]
+        # token的在原indices的维度下标
         token_ids_flat = torch.arange(indices.size(0), device=device).repeat_interleave(indices.size(1))
+        # 专家下标的列表，专家选择的k在原indices的维度下标
         expert_k_flat = torch.arange(indices.size(1), device=device).repeat(indices.size(0))
         
         # Use bincount for efficient counting
+        # 每个rank的token数
         send_counts_t = torch.bincount(dst_ranks_flat, minlength=self.world_size).long()
         
         # Sort by destination rank for efficient gathering
+        # 按照rank值返回的token的下标的的顺序
         sort_indices = torch.argsort(dst_ranks_flat)
+        #
+        # 原维度下标列表，经过rank排序的
         sorted_token_ids = token_ids_flat[sort_indices]
+        # 排序后的rank列表
         sorted_dst_ranks = dst_ranks_flat[sort_indices]
+        # 专家id列表
         sorted_expert_ids = indices_flat[sort_indices]
+        # 专家下标的列表
         sorted_expert_k = expert_k_flat[sort_indices]
         
         # Gather tokens efficiently
+        # token数据列表，排序后
         send_buf = dp_x[sorted_token_ids]
         
         # Create metadata tensor efficiently with consistent int32 dtype
@@ -53,19 +64,25 @@ class PyTorchAllToAll:
             torch.zeros_like(sorted_expert_ids, dtype=torch.int32)
         ], dim=1)  # [total_tokens, META_DIM]
         
-        # Communication
+        #数量数据缓存
         recv_counts_t = torch.empty(self.world_size, dtype=torch.long, device=device)
+
+        # GPU之间同步相互会给对方多少个token
         dist.all_to_all_single(recv_counts_t, send_counts_t)
-        
+        # 计算接收的token数
         total_recv = recv_counts_t.sum().item()
+        # 准备接收token的缓冲区
         recv_buf = torch.empty(total_recv, cfg.hidden_dim, dtype=cfg.in_dtype, device=device)
+
         recv_meta = torch.empty(total_recv, self.META_DIM, dtype=torch.int32, device=device)
         
+        # 接收数据
         dist.all_to_all_single(
             recv_buf, send_buf,
             output_split_sizes=recv_counts_t.tolist(),
             input_split_sizes=send_counts_t.tolist(),
         )
+        # 接收元数据
         
         dist.all_to_all_single(
             recv_meta.view(-1), send_meta.view(-1),
@@ -78,6 +95,7 @@ class PyTorchAllToAll:
         local_eids = global_eids % self.num_local_experts
         
         # Use scatter operations for efficient assignment
+        # 专家数量
         expert_num_tokens = torch.bincount(local_eids, minlength=self.num_local_experts).int()
         
         # Pre-allocate expert tensors
@@ -189,7 +207,7 @@ def custom_kernel(data: input_t) -> output_t:
     torch.cuda.set_device(rank)
 
     ata = PyTorchAllToAll(cfg, rank, world_size)
-
+    # rank_Data.indices是每个token选择的专家id
     expert_num, expert_x, expert_meta = ata.dispatch(rank_data.x, rank_data.indices)
     expert_y = expert_x.to(cfg.out_dtype) * (1 + rank)
     y = torch.zeros(
